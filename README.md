@@ -6,83 +6,55 @@ A simple helper mix-in for authors of fluent asynchronous APIs.
 Writing an API with flasync
 ---------------------------
 
-Writing a fluent API with flasync is very close to writing a regular
-fluent JavaScript object. The differences are that the flasync library
-has to be mixed-in by doing a `flasync(this)` in your constructor.
+Writing a fluent API with flasync is done by authoring a plain
+object with synchronous or asynchronous methods, following a
+few simple conventions, and then wrapping it into a call to
+`flasyncify`.
 
-All synchronous methods have to be wrapped in a call to `this.asyncify`,
-and all asynchronous methods must be wrapped with `this.async`.
-There's no constraint on the signature of synchronous methods
-(except that they must return `this`, being fluent).
-Asynchronous methods must take a callback as their last parameter.
+Methods can gain access to the object by adding a private `_this`
+parameter. That parameter should not be specified on the calling
+side as its value will be filled by the library.
 
-Here's an example of a simple API that can write to the console a text
-literal using the `write` method, and dump the contents of a file to
-the console:
+A Flasync API behaves like a promise that can be awaited and that
+returns a value.
+
+Here's an example of a simple API that can write to the console
+a text literal using the `write` method, and dump the contents of
+a file to the console:
 
 ```javascript
-'use strict';
-var flasync = require('flasync');
-var fs = require('fs');
+import flasyncify from 'flasync';
+import fs from 'fs/promises';
 
-var Dump = function Dump() {
-  flasync(this);
-  var self = this;
-
-  this.write = this.asyncify(
-    this._write = function(text) {
-
-    Console.log(text);
-    return this;
-  });
-
-  this.fromFile = this.async(
-    this._fromFile = function(path, next) {
-    
-    fs.readFile(path, function (err, text) {
-      if (err) {
-        next(err);
-        return;
-      }
-      self._write(text);
-      next();
-    });
-    return this;
+const dump = flasyncify({
+  write: text => Console.log(text),
+  fromFile: async (path, _this) => {
+    const text = await fs.readFile(path);
+    _this.write(text);
   });
 };
 ```
 
-Notice how the `fromFile` method calls the non-asynchronified private
-version of write, to avoid wasteful and unclear asynchronous calls to a
-method that does not require to be called asynchronously.
+Notice how the `fromFile` method calls the synchronous write
+method.
 Methods that need to call other methods should do the same.
-Internally, methods should always call the private versions of other
-methods.
-
-The `then` and `finally` methods are added to the object when applying
-the mix-in.
+If the called method uses a private `_this` last parameter, the
+caller method should pass this parameter explicitly.
 
 Using an API built with flasync
 -------------------------------
 
-Here's some sample code using the API defined in the previous section:
+From the caller's side, the API looks and behaves like a
+chainable, but asynchronous and awaitable object.
+
+Here's some sample code using the API defined in the previous
+section:
 
 ```javascript
-var Dump = require('./lib/dump');
-
-var dump = new Dump();
-
-dump
-  .write('The file readme.txt contains:')
-  .fromFile('readme.txt')
-  .write('End of file...')
-  .then(function(next) {
-    // do something else
-    next();
-  })
-  .finally(function() {
-    // do one final thing
-  });
+await dump
+  .write('The file lipsum.txt contains:')
+  .fromFile('lipsum.txt')
+  .write('End of file...');
 ```
 
 The output of this program looks like this:
@@ -95,50 +67,190 @@ End of file...
 
 As you can see, the output order is the same as the calling order,
 despite the fact that fromFile is asynchronous, and write is not.
-That means that the second write call has been transformed into an
-asynchronous method call, so that it can happen after the file
-read has called back.
+That means that the write calls have been transformed into
+asynchronous method calls, so that they can happen in the correct
+order.
 
-Also notice that no callback function is present, as the method
-chaining gives enough information about the desired outcome.
+Custom setup method
+-------------------
 
-The `then` method has been provided by flasync.
-Then blocks can be inserted at any stage of the call chain.
+The API author can optionally provide an implicit `setup`
+synchronous or asynchronous method that will implicitly
+get queued before any other method call.
 
-The `finally` method should be used when terminating a chain
-of calls.
-It doesn't mean the API can't be used after this has been called,
-but it shouldn't be used until the callback function has been called.
-By design, the `finally` method is not fluent.
+This can be used to setup some additional or complex initial
+state.
+
+```javascript
+setup: _this => {
+  _this.something = "one more thing";
+},
+```
+
+The `setup` method receives the API object as its only parameter.
+
+This method should not be calling into other methods. Doing
+so would result in unknown behavior and is not a supported
+scenario.
+
+Providing a return value
+------------------------
+
+The methods of a Flasync object may contribute a final value to
+the global promise. The initial value or seed can be provided
+as an additional parameter to `flasyncify`. Methods may access
+or modify the current value using `_this._value`.
+
+```javascript
+import flasyncify from 'flasync';
+import fs from 'fs/promises';
+
+const fileSizeCounter = flasyncify({
+  countFileSize: async (path, _this) =>
+    _this._value += await fs.statfs(path).bsize,
+  countDirFileSizes: async (path, _this) => {
+    for (const file in await fs.readdir(path)) {
+      await _this.countFileSize(file, _this);
+    }
+  }
+}, 0);
+```
+
+> **Note**: This is not production code. For the sake of brevity
+  and clarity, no error handling and no subdirectory handling
+  is presented.
+
+The final value is what you get when you await the call chain.
+
+```javascript
+const tempTotalSize = await fileSizeCounter
+  .countDirFileSizes("/temp")
+  .countDirFileSizes("/tmp");
+```
+
+> **Implementation detail**: 
+  When the value object is something mutable, a clone is made
+  to avoid previous calls to the API from propagating to
+  future ones.
+
+The value that is returned from the async call chain doesn't
+have to be the raw latest value of `_this._value`.
+The API author may provide a `return` async method that does
+post-processing after all the other calls have finished executing,
+and return a custom value.
+
+This is also the place to do cleanup from any state other than
+the value that you may have been storing as private members.
+If you don't cleanup what you setup, there's a possibility that
+this additional state might propagate between usages of the API.
+In lots of ways, this is like static state and should be avoided.
+
+```javascript
+const returningApi = flasyncify({
+  setup: _this => {
+    _this.something = "one more thing";
+  },
+  write: async (text, _this) => {
+    await delay(0);
+    _this._value.push(text, _this);
+  },
+  return: async (value, _this) => {
+    await delay(0);
+    delete _this.something;
+    return `${_this._value.join(', ')}, and ${_this.something}`;
+  }
+}, []);
+
+console.log(await returningApi
+  .write("one")
+  .write("two")
+  .write("three")
+);
+```
+
+The code above will log `"one, two, three, and one more thing"`.
+
+The `return` method should not be calling into other methods. Doing
+so would result in unknown behavior and is not a supported
+scenario.
 
 Error handling
 --------------
 
-Errors should be thrown from methods like usual. If the user of
-your API provided an `onError` handler, that handler will receive
-the error as its parameter. If no error handler is specified,
-the error will bubble up the stack. Because of asynchrony however,
-the API user should not count on being able to try/catch those exceptions,
-and should use an error handler instead, unless the desired behavior
-is for the errors to bubble up the stack to a global error handler
-for the application.
+Errors should be thrown from methods like usual, and can be caught
+with `try/catch/finally` blocks like with any awaited promise call.
 
 ```javascript
-dump.onError(function(err) {
-  // Do something with the error
-})
+const throwingApi = flasyncify({
+  throw: () => {throw new Error("Exception!");},
+  increment: _this => {
+    _this._value++;
+  }
+}, 0);
+
+try {
+  const val = await throwingApi
+    .increment()
+    .throw()
+    .increment();
+}
+catch(ex) {
+  // ... do something with the exception
+}
+finally {
+  // Put code that should always run here.
+}
 ```
 
-The error handler has to be added before the throwing method is called.
+What about those `delay` calls?
+-------------------------------
+
+Some of the above samples use `await delay(0);` to introduce some async behavior into code that doesn't strictly require to be
+async. This is done to keep the samples simple and readable,
+but is not something you'd typically do outside of samples and
+test code.
+
+Still, the `delay` function is provided as an export of the
+library.
+
+Another semi-useful function exported by the library is
+`promisify`, that takes a synchronous or asynchronous function
+and wraps it into a promise so it can be awaited later.
+This is not a typically useful thing to do, but it's used
+internally by the library and is exported as a shortcut for
+those who may find it useful.
+
+Dependency and AI policies
+--------------------------
+
+This library has no dependency other than what JavaScript and
+Node.js provide out of the box, be it at runtime or at design
+time.
+This is to keep things as simple as possible and to avoid the
+propagation of issues from dependencies.
+Nobody likes to get emails from dependabot telling you to
+upgrade a library you don't even know because your test
+framework depends on it through five levels of transitive
+dependencies.
+
+As for AI, I don't use it at all, as a matter of principle.
+This was written by a squishy meat brain, for better or for
+worse.
+I also don't take AI pull requests, beyond dependabot but
+there won't be any of that for this library.
+If a bot makes a good suggestion as a pull request, which can
+happen, I'll take the idea and rewrite the code myself.
 
 Blog posts about this library
 -----------------------------
 
-For more info...
+These blog posts were written about the first version of this
+library and provide some insights about why it exists and
+explain some of the original design choices.
 
-1. [API Requirements](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-1-api-requirements)
-2. [Building an API](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-2-building-an-api)
-3. [The helper library](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-3-the-helper-library)
-4. [Nope, Q won't work](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-4-nope-q-won%E2%80%99t-work)
-5. [Internally calling methods](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-5-internally-calling-methods)
-6. [Recursive calls](https://weblogs.asp.net/bleroy/fluent-asynchronous-api-6-recursive-tail-calls)
+1. [API Requirements](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-1-api-requirements/)
+2. [Building an API](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-2-building-an-api)
+3. [The helper library](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-3-the-helper-library)
+4. [Nope, Q won't work](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-4-nope-q-won%E2%80%99t-work)
+5. [Internally calling methods](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-5-internally-calling-methods)
+6. [Recursive calls](https://web.archive.org/web/20261114182122/https://weblogs.asp.net/bleroy/fluent-asynchronous-api-6-recursive-tail-calls)

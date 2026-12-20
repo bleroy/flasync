@@ -1,223 +1,212 @@
-// DecentCMS (c) 2014 Bertrand Le Roy, under MIT. See LICENSE.txt for licensing details.
-'use strict';
-var expect = require('chai').expect;
-var flasync = require('../lib/flasync');
+// Flasync Fluent Asynchronous API Helper test suite
+// (c) 2014-2026 Bertrand Le Roy, under MIT
+// See LICENSE.txt for licensing details.
+// Designed and written 100% by a squishy brain
+// Look, Ma, no dependencies!
+
+import {default as flasyncify, promisify, delay} from '../lib/flasync.mjs';
+import assert from 'node:assert/strict';
+import {describe, it} from 'node:test';
+
+describe('Promise', async () => {
+  it('can be built from a promisified Lambda, awaited and access closure', async () => {
+    let steps = [];
+    await promisify(() => steps.push(1))
+      .then(() => steps.push(2))
+      .finally(() => steps.push(3));
+    assert.deepEqual(steps, [1, 2, 3]);
+  });
+
+  it('can be built from promisified async functions, awaited and access closure', async () => {
+    let steps = [];
+    await promisify(async () => {
+      await delay(0);
+      steps.push(1);
+    })
+      .then(async () => {
+        await delay(0);
+        steps.push(2);
+      })
+      .finally(async () => {
+        await delay(0);
+        steps.push(3);
+      });
+    assert.deepEqual(steps, [1, 2, 3]);
+  });
+
+  // Skipping this as it actually doesn't work, *this* is undefined inside
+  // the Lambda, even though it has been bound, which shows that
+  // *Promise.prototype.then* and await strip the context from the callback.
+  it('can be bound to a closure object', {skip: true}, async () => {
+    const thing = [];
+    await promisify(((a, b) => {
+      this.push(a);
+      this.push(b);
+    }).bind(thing, 1, 2));
+    assert.deepEqual(thing, [1, 2]);
+  });
+
+  it('can be bound to parameters', async () => {
+    const thing = [];
+    await promisify(((a, b, _this) => {
+      _this.push(a);
+      _this.push(b);
+    }).bind(undefined, 1, 2, thing));
+    assert.deepEqual(thing, [1, 2]);
+  });
+
+  it('can catch exceptions, that interrupt the flow', async () => {
+    let error;
+    let finallyCalled = false;
+    let thenCalled = false;
+    await promisify(() => {throw new Error("Oops!");})
+      .then(() => {thenCalled = true;})
+      .catch(reason => {error = reason;})
+      .finally(() => {finallyCalled = true;});
+    assert.equal(error.message, "Oops!");
+    assert.ok(!thenCalled);
+    assert.ok(finallyCalled);
+  });
+
+  it('executes a mix of sync and async functions in the specified order', async() => {
+    let result = [];
+    await promisify(async () => {
+        await delay(0);
+        result.push(0);
+    });
+    await promisify(() => result.push(1));
+    await promisify(async () => {
+        await delay(0);
+        result.push(2);
+    });
+    await promisify(() => result.push(3));
+    assert.deepEqual(result, [0, 1, 2, 3]);
+  });
+});
 
 describe('Flasync Fluent Async API helper', function() {
   // Build an API using the library
-  var Api = function Api(output) {
-    var self = this;
-    this.output = output || [];
-    flasync(this);
-    // It has one synchronous method
-    this.writeSync = this.asyncify(
-      this._writeSync = function writeSync(label, text) {
-
-        this.output.push(label + ':' + text);
-        return this;
+  const api = flasyncify({
+      setup: _this => _this._value = [],
+      writeSync: (label, text, _this) => {
+        _this._value.push(label + ':' + text)
+      },
+      write: async (label, text, _this) => {
+        await delay(0);
+        _this.writeSync(label, text, _this);
+      },
+      writeToken: async (label, text, _this) => {
+        await delay(0);
+        await _this.write(label, '[' + text + ']', _this);
       }
-    );
-    // And asynchronous methods
-    this.write = this.async(
-      this._write = function write(label, text, next) {
-        process.nextTick(function () {
-          self._writeSync(label, text);
-          next();
-        });
-      return this;
     });
-    // An async method that calls another
-    this.writeToken = this.async(
-      this._writeToken = function writeToken(label, text, next) {
 
-      self._write(label, '[' + text + ']', next);
-      return this;
-    })
-  };
+  it('behaves as a promise once flasyncified', async () => {
+    const output = await api
+      .write('barre', 'bar')
+      .writeToken('base', 'baz')
+      .writeSync('cinq', 'sync');
+    assert.deepEqual(output, ["barre:bar","base:[baz]","cinq:sync"]);
+  });
 
-  it('behaves as a synchronous API as long as only synchronous methods are called', function() {
-    var api = new Api();
-
-    api
+  it('behaves when only synchronous methods are called', async () => {
+    const output = await api
       .writeSync('fou', 'foo')
       .writeSync('barre', 'bar')
       .writeSync('base', 'baz');
 
-    expect(api.output).to.deep.equal(['fou:foo', 'barre:bar', 'base:baz']);
+    assert.deepEqual(output, ['fou:foo', 'barre:bar', 'base:baz']);
   });
 
-  it('preserves call order even for synchronous methods called after an asynchronous one', function(done) {
-    var api = new Api();
-
-    api
+  it('preserves call order even for synchronous methods called after an asynchronous one', async () => {
+    const output = await api
       .writeSync('fou', 'foo')
       .write('barre', 'bar')
-      .writeSync('base', 'baz')
-      .then(function thenAssertAndFinish() {
-        expect(api.output).to.deep.equal(['fou:foo', 'barre:bar', 'base:baz']);
-        done();
-      });
+      .writeSync('base', 'baz');
+    assert.deepEqual(output, ['fou:foo', 'barre:bar', 'base:baz']);
   });
 
-  it('executes asynchronous continuations in order', function(done) {
-    var api = new Api();
+  it('can be called multiple times when a setup method is provided', async () => {
+    const output1 = await api.write('fou', 'foo');
+    const output2 = await api
+      .writeSync('barre', 'bar')
+      .write('base', 'baz');
+    assert.deepEqual(output1, ['fou:foo']);
+    assert.deepEqual(output2, ['barre:bar', 'base:baz']);
+  });
 
-    api
+  it('can be called multiple times when a mutable initial value is provided', async () => {
+    const api = flasyncify({
+      write: async (label, text, _this) => {
+        await delay(0);
+        _this._value.push(label + ':' + text);
+      }
+    }, []);
+    const output1 = await api.write('fou', 'foo');
+    const output2 = await api
+      .write('barre', 'bar')
+      .write('base', 'baz');
+    assert.deepEqual(output1, ['fou:foo']);
+    assert.deepEqual(output2, ['barre:bar', 'base:baz']);
+  });
+
+  it('can handle exceptions and suspend execution', async () => {
+    let caught = false;
+    let finallyHit = false;
+    let highest = 0;
+    let val = -1;
+
+    const throwingApi = flasyncify({
+      throw: () => {throw new Error("Exception!");},
+      increment: _this => {
+        _this._value++;
+        highest = _this._value;
+      }
+    }, 0);
+
+    try {
+      val = await throwingApi
+        .increment()
+        .throw()
+        .increment();
+    }
+    catch(ex) {
+      caught = true;
+    }
+    finally {
+      finallyHit = true;
+    }
+
+    assert.ok(caught);
+    assert.ok(finallyHit);
+    assert.equal(val, -1); // A value is never retrieved because an exception was thrown
+    assert.equal(highest, 1); // But highest received the value after the one time increment was called
+  });
+
+  it('can do async post processing of the value in a return method', async () => {
+    const returningApi = flasyncify({
+      setup: _this => {
+        _this._value = [];
+        _this.something = "one more thing";
+      },
+      writeSync: (label, text, _this) => {
+        _this._value.push(label + ':' + text)
+      },
+      write: async (label, text, _this) => {
+        await delay(0);
+        _this.writeSync(label, text, _this);
+      },
+      return: async (value, _this) => {
+        await delay(0);
+        delete _this.something;
+        return `[${_this._value.join(', ')}], ${_this.something}`;
+      }
+    });
+
+    const processedValue = await returningApi
       .write('fou', 'foo')
-      .then(function thenWriteBar(next) {
-        api.output.push('bar');
-        next();
-      })
-      .then(function thenWriteBaz(next) {
-        api.output.push('baz');
-        next();
-      })
-      .then(function thenAssertAndFinish() {
-        expect(api.output).to.deep.equal(['fou:foo', 'bar', 'baz']);
-        done();
-      });
-  });
-
-  it('can nest async calls', function(done) {
-    var api = new Api();
-
-    api
-      .write('fou', 'foo')
-      .then(function thenMakeNestedCalls(next) {
-        api
-          .writeSync('barre', 'bar')
-          .write('base', 'baz')
-          .then(function thenAssertAndFinish() {
-            expect(api.output).to.deep.equal(['fou:foo', 'barre:bar', 'base:baz']);
-            done();
-          });
-        next();
-      });
-  });
-
-  it('can end the chain and restart it later', function(done) {
-    var api = new Api();
-
-    api
-      .write('fou', 'foo')
-      .writeSync('base', 'baz')
-      .finally(function finallyChainMoreCalls() {
-        api
-          .write('barre', 'bar')
-          .then(function thenAssertAndContinue(next) {
-            expect(api.output).to.deep.equal(['fou:foo', 'base:baz', 'barre:bar']);
-            next();
-          })
-          .finally(function finallyMakeAnotherCall() {
-            api.finally(function finallyMakeYetAnotherCall() {
-              api.finally(done);});
-          });
-      });
-  });
-
-  it('can end the chain after synchronous methods only as well', function(done) {
-    var api = new Api();
-
-    api
-      .writeSync('fou', 'foo')
-      .finally(function finallyAssertAndFinish() {
-        expect(api.output).to.deep.equal(['fou:foo']);
-        done();
-      });
-  });
-
-  it.skip('can nest finally inside an async method', function(done) {
-    // This is skipped, but left in to demonstrate a subtle case of
-    // deadlock: next is never called because the execution of the
-    // finally is contingent on the outer then's next callback
-    // being called.
-    var api = new Api();
-
-    api
-      .then(function thenRegisterNextTick(next) {
-        process.nextTick(function onTick() {
-          api.finally(next);
-        });
-      })
-      .finally(done);
-  });
-
-  it('can nest finally inside an async method by using an inner api instance', function(done) {
-    // This is a working version of the previous test.
-    var api = new Api();
-
-    api
-      .then(function thenRegisterNextTick(next) {
-        var innerApi = new Api();
-        process.nextTick(function onTick() {
-          innerApi.finally(next);
-        });
-      })
-      .finally(done);
-  });
-
-  it('lets asynchronous methods call other asynchronous methods', function(done) {
-    var api = new Api();
-
-    api
-      .write('fou', 'foo')
-      .writeToken('barre', 'bar')
-      .writeToken('base', 'baz')
-      .write('donne', 'done')
-      .then(function thenAssertAndFinish() {
-        expect(api.output).to.deep.equal(['fou:foo', 'barre:[bar]', 'base:[baz]', 'donne:done']);
-        done();
-      })
-  });
-
-  it('can handle synchronous exceptions and suspend execution', function(done) {
-    var api = new Api();
-    var hit = false;
-
-    api
-      .onError(function onError(err) {
-        expect(hit).to.be.false;
-        done();
-      })
-      .then(function thenThrow(next) {
-        throw new Error('oops');
-      })
-      .then(function thenSetHitToTrue(next) {
-        hit = true;
-      });
-  });
-
-  it('can handle asynchronous exceptions and suspend execution', function(done) {
-    var api = new Api();
-    var hit = false;
-
-    api
-      .onError(function onError(err) {
-        expect(hit).to.be.false;
-        done();
-      })
-      .then(function thenThrow(next) {
-        process.nextTick(function() {
-          next(new Error('oops'));
-        });
-      })
-      .then(function thenSetHitToTrue(next) {
-        process.nextTick(function() {
-          hit = true;
-          next();
-        });
-      });
-  });
-
-  it('lets exceptions through if no error handler is defined', function() {
-    var api = new Api();
-
-    expect(function asynchronouslyThrow() {
-      api
-        .then(function thenThrow(next) {
-          throw new Error('oops');
-        })
-    })
-      .to.throw('oops');
+      .write('barre', 'bar');
+    
+    assert.equal(processedValue, "[fou:foo, barre:bar], one more thing");
   });
 });
