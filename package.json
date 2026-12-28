@@ -1,13 +1,18 @@
 {
   "name": "flasync",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "A simple helper library for authors of fluent asynchronous APIs.",
   "type": "module",
   "main": "./lib/flasync.mjs",
   "test": "./test/index.js",
+  "files": [
+    "README.md",
+    "LICENSE",
+    "lib/"
+  ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/bleroy/flasync.git"
+    "url": "git+https://github.com/bleroy/flasync.git"
   },
   "keywords": [
     "asynchronous",

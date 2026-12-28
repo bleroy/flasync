@@ -198,7 +198,6 @@ describe('Flasync Fluent Async API helper', function() {
       },
       return: async (value, _this) => {
         await delay(0);
-        delete _this.something;
         return `[${_this._value.join(', ')}], ${_this.something}`;
       }
     });
@@ -208,5 +207,132 @@ describe('Flasync Fluent Async API helper', function() {
       .write('barre', 'bar');
     
     assert.equal(processedValue, "[fou:foo, barre:bar], one more thing");
+  });
+
+  it('can call setup with parameters', async () => {
+    const apiWithSetupParameters = flasyncify({
+      setup: (a, b, _this) => {
+        _this.a = a;
+        _this.b = b;
+      },
+      add: (text, _this) => _this._value.push(text),
+      return: (value, _this) => {
+        const result = [_this.a, ..._this._value, _this.b].join(' ');
+        delete _this.a;
+        delete _this.b;
+        return result;
+      }
+    }, []);
+
+    const result = await apiWithSetupParameters("hello", "goodbye")
+      .add("bonjour")
+      .add("au revoir");
+
+    assert.equal(result, "hello bonjour au revoir goodbye");
+  });
+
+  it('can loop over an array from an API method', async () => {
+    const looping = flasyncify({
+      add: (str, _this) => _this._value.push(str),
+      addMany: async (array, _this) => {
+        for (const item of array) {
+          _this.add(item, _this);
+          await delay(0);
+        }
+      }
+    }, []);
+
+    function* enumerable() {
+      yield "foo";
+      yield "bar";
+      yield "baz";
+    }
+
+    const result = await looping
+      .add("prefix")
+      .addMany(["fou", "barre", "base"])
+      .addMany(enumerable())
+      .add("post");
+
+    assert.deepEqual(result, [
+      "prefix",
+      "fou",
+      "barre",
+      "base",
+      "foo",
+      "bar",
+      "baz",
+      "post",
+    ]);
+  });
+
+  it('can loop over an array from the calling side', async () => {
+    function* enumerable() {
+      yield "foo";
+      yield "bar";
+      yield "baz";
+    }
+
+    const result = await api
+      .write("pre", "prefix")
+      .forEach(
+        ["fou", "barre", "base"],
+        async (item, chain) => await chain.write("arr", item, chain)
+      )
+      .forEach(
+        enumerable(),
+        async (item, chain) => await chain.write("enum", item, chain)
+      )
+      .write("post", "post");
+
+    assert.deepEqual(result, [
+      "pre:prefix",
+      "arr:fou",
+      "arr:barre",
+      "arr:base",
+      "enum:foo",
+      "enum:bar",
+      "enum:baz",
+      "post:post",
+    ]);
+  });
+
+  it('can do all the things', async () => {
+    const stringBuilder = flasyncify({
+      setup: (seed, separator, prefix, postfix, _this) => {
+        if (seed) _this._value = [seed];
+        _this.separator = separator;
+        _this.prefix = prefix;
+        _this.postfix = postfix;
+      },
+      append: async (str, _this) => {
+        _this._value.push(str);
+        await delay(0);
+      },
+      appendMany: async (array, _this) => {
+        for (const item of array) {
+          await _this.append(item, _this);
+        }
+      },
+      prepend: async (str, _this) => {
+        _this._value.unshift(str);
+        await delay(0);
+      },
+      return: (value, _this) => {
+        return [_this.prefix, ...value, _this.postfix]
+          .join(_this.separator);
+      }
+    }, []);
+
+    const concatenated = await stringBuilder("seed", " ", "[", "]")
+      .append("foo")
+      .appendMany(["one", "two", "three"])
+      .append("bar")
+      .forEach(["four", "five"], async (item, chain) => {
+        await chain.append(`[${item}]`, chain);
+      })
+      .prepend("baz");
+    
+    assert.equal(concatenated, "[ baz seed foo one two three bar [four] [five] ]");
   });
 });
